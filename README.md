@@ -221,6 +221,136 @@ POST /v1/messages (with tools)
 - The systemd service uses `PrivateTmp=true` and `NoNewPrivileges=true`
 - `exec` tool output is capped at 50KB, `web_fetch` at 100KB
 
+## Using with Hermes Agent
+
+[Hermes](https://github.com/hermes-ai) is an AI agent framework with Telegram, Discord, and desktop interfaces. The proxy lets Hermes use your Claude Max subscription instead of burning API credits, with full tool support via the MCP bridge.
+
+### Hermes Server (Linux/VM)
+
+1. **Install the proxy** on the same machine as Hermes:
+
+   ```bash
+   git clone https://github.com/buddy-pieron/claude-code-cli-proxy.git
+   cd claude-code-cli-proxy
+   ```
+
+2. **Authenticate Claude CLI:**
+
+   ```bash
+   npm install -g @anthropic-ai/claude-code
+   claude auth login    # follow the OAuth flow
+   claude -p "hello" --output-format json   # verify
+   ```
+
+3. **Start the proxy** (port 8070 is Hermes convention):
+
+   ```bash
+   PORT=8070 FORCE_CLI=1 MCP_TOOLS=1 node server.js
+   ```
+
+4. **Configure Hermes** (`config.yaml` or your model provider config):
+
+   ```yaml
+   model:
+     provider: custom
+     default: claude-sonnet-4-6
+     api_mode: anthropic_messages    # critical: not chat_completions
+
+   custom_providers:
+     claude-local:
+       base_url: http://localhost:8070   # no trailing /v1
+       api_key: not-used
+       api_mode: anthropic_messages
+       models:
+         - claude-sonnet-4-6
+         - claude-opus-4-6
+   ```
+
+   **Common mistakes:**
+   - Setting `base_url` to `http://localhost:8070/v1` creates double-path requests (`/v1/v1/messages`). Hermes appends `/v1/messages` automatically in `anthropic_messages` mode.
+   - Leaving `api_mode` as `chat_completions` sends OpenAI-format requests the proxy can't parse.
+
+5. **Run as a service** (recommended):
+
+   ```bash
+   sudo cp claude-cli-proxy.service /etc/systemd/system/
+   # Edit the service file to set PORT=8070 and your user
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now claude-cli-proxy
+   ```
+
+### Hermes Desktop (Windows)
+
+1. **Install Node.js 18+** from https://nodejs.org
+
+2. **Install and authenticate Claude CLI:**
+
+   ```powershell
+   npm install -g @anthropic-ai/claude-code
+   claude auth login
+   ```
+
+3. **Clone and run the proxy:**
+
+   ```powershell
+   git clone https://github.com/buddy-pieron/claude-code-cli-proxy.git
+   cd claude-code-cli-proxy
+
+   # PowerShell (recommended for tool execution):
+   $env:PORT="8070"; $env:FORCE_CLI="1"; $env:MCP_TOOLS="1"; $env:HERMES_SHELL="powershell"; node server.js
+
+   # Or cmd.exe:
+   set PORT=8070 && set FORCE_CLI=1 && set MCP_TOOLS=1 && node server.js
+   ```
+
+4. **Point Hermes Desktop** at `http://localhost:8070` with `api_mode: anthropic_messages`.
+
+5. **Run on startup** (optional): Create a scheduled task or use PM2:
+
+   ```powershell
+   npm install -g pm2
+   pm2 start server.js --name claude-proxy -- --port 8070
+   pm2 startup    # generates a startup script
+   pm2 save
+   ```
+
+### Hermes Tool Integration
+
+When Hermes sends tool definitions in the request, the proxy automatically activates the MCP bridge. Claude calls tools natively through MCP, no prompt injection needed.
+
+**Builtin tools** (work out of the box, no Hermes config needed):
+- `exec` - shell commands (bash on Linux, cmd/PowerShell on Windows)
+- `read_file` / `write_file` / `edit_file` - file operations
+- `web_fetch` - HTTP GET requests
+
+**Custom Hermes tools**: If Hermes sends tool definitions that match a builtin name, the proxy uses the Hermes-provided schema but the local executor. Unknown tools are accepted but return "not implemented" until Hermes callback support is added.
+
+### Verifying the Integration
+
+```bash
+# 1. Check proxy health
+curl http://localhost:8070/health
+
+# 2. Check Hermes can reach the proxy
+# Look for POST /v1/messages in proxy logs (LOG_LEVEL=debug for verbose output)
+
+# 3. Test tool execution
+curl -s http://localhost:8070/v1/messages \
+  -H "Content-Type: application/json" \
+  -d '{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"What OS is this? Use the exec tool to run uname -a"}],"tools":[{"name":"exec","description":"Run a command","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],"stream":false}'
+```
+
+### Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `404 /v1/v1/messages` | Remove `/v1` from `base_url`. Use `http://localhost:8070`, not `http://localhost:8070/v1` |
+| `400 Invalid JSON body` | Set `api_mode: anthropic_messages` in Hermes config, not `chat_completions` |
+| `503 claude_cli_not_found` | Install Claude CLI: `npm install -g @anthropic-ai/claude-code` |
+| `authentication_error` | Run `claude auth login` to refresh OAuth token |
+| `rate_limit_error` / 429 | Max plan rate limit hit. Space out requests or add delay between turns |
+| Tools not executing | Verify `MCP_TOOLS=1` is set (default). Check proxy logs for `[MCP]` messages |
+
 ## Known Limitations
 
 - **Subprocess latency**: Each request spawns a new `claude` process. 1-3s cold start before first token.
