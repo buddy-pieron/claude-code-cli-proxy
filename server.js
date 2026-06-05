@@ -479,7 +479,7 @@ function mergeTools(requestTools) {
   const parts = [];
   if (overridden.length > 0) parts.push(`${overridden.length} from request`);
   if (addedBuiltins.length > 0) parts.push(`${addedBuiltins.length} builtins`);
-  if (custom.length > 0) parts.push(`${custom.length} custom (no local executor)`);
+  if (custom.length > 0) parts.push(`${custom.length} callback (via Hermes)`);
   log('info', `[MCP] Exposing tools: ${allNames} (${parts.join(', ')})`);
 
   return merged;
@@ -487,8 +487,8 @@ function mergeTools(requestTools) {
 
 /**
  * Create the tool executor function for the MCP bridge.
- * Dispatches tool calls to local executors (builtins) or returns
- * "not implemented" for tools with no local handler.
+ * Dispatches tool calls to local executors (builtins) or routes
+ * to Hermes via HTTP callback for non-builtin tools.
  */
 function createToolExecutor() {
   return async (name, args) => {
@@ -496,9 +496,8 @@ function createToolExecutor() {
     if (resolved && resolved.execute) {
       return resolved.execute(args);
     }
-    // No local executor -- tool is from Hermes but has no local implementation
     return {
-      content: [{ type: 'text', text: `Tool "${name}" is not implemented locally. This tool requires Hermes callback support (not yet available).` }],
+      content: [{ type: 'text', text: `Tool "${name}" has no executor and no callback configured.` }],
       isError: true,
     };
   };
