@@ -1,0 +1,52 @@
+[Unit]
+Description=Claude CLI Proxy — Anthropic Messages API over claude -p subprocess
+Documentation=file:///home/cb/clawd/scripts/claude-cli-proxy/README.md
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=cb
+Group=cb
+WorkingDirectory=/home/cb/clawd/scripts/claude-cli-proxy
+
+# Environment
+Environment=NODE_ENV=production
+Environment=PORT=8082
+Environment=HOST=127.0.0.1
+Environment=LOG_LEVEL=info
+Environment=REQUEST_TIMEOUT_MS=120000
+
+# If claude is installed in a non-standard location, set CLAUDE_BIN here:
+# Environment=CLAUDE_BIN=/home/cb/.local/bin/claude
+
+# Inherit PATH so the claude binary is discoverable
+EnvironmentFile=-/home/cb/.config/claude-cli-proxy/env
+
+ExecStart=/usr/bin/node /home/cb/clawd/scripts/claude-cli-proxy/server.js
+
+# Restart policy
+Restart=on-failure
+RestartSec=5s
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/cb/.claude /home/cb/.config /tmp
+ProtectHome=read-only
+ReadOnlyPaths=/home/cb/clawd/scripts/claude-cli-proxy
+
+# Output
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=claude-cli-proxy
+
+# Resource limits
+MemoryMax=512M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

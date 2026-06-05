@@ -1,320 +1,233 @@
-# Claude Code CLI Proxy
+# Claude CLI Proxy
 
-Turn your Claude Code subscription into a local OpenAI-compatible API.
+A local HTTP server that wraps `claude -p` as a standard **Anthropic Messages API** endpoint. Use your Claude Max subscription ($200/mo, unlimited tokens) from any tool that speaks the Anthropic API: OpenClaw, Roo Code, Cursor, custom agents, etc.
 
-Every request routes through the `claude` CLI binary on your machine, billing against your existing Claude Code subscription ($20/mo Pro or $100/mo Max) instead of per-token API pricing. Use Claude from any tool that speaks the OpenAI or Anthropic API format: Cursor, Continue, Open WebUI, LiteLLM, custom apps, etc.
-
-## How It Works
+**v2.0** adds an MCP loopback bridge so Claude can call tools (exec, file ops, web fetch) natively through the CLI, with zero API credits.
 
 ```
-Your App  -->  Claude Code CLI Proxy  -->  claude CLI binary  -->  Anthropic
-(OpenAI format)    (localhost:8070)        (your subscription)     (no extra cost)
+Your app              Claude CLI Proxy               Claude CLI            Anthropic
+POST /v1/messages  ──────────────────────────►  claude -p "<prompt>"  ──────► api.anthropic.com
+                   ◄──────────────────────────  stream-json output    ◄──────  (via OAuth)
+Anthropic API fmt  stream-json -> SSE/JSON       + MCP tool calls
 ```
 
-The proxy spawns the `claude` CLI in print mode for each request, translates between OpenAI/Anthropic message formats and the CLI's stream-json output, and returns standard SSE streaming or JSON responses. Your app thinks it's talking to an OpenAI-compatible API. The CLI thinks it's running a normal session. Anthropic bills it against your subscription.
+## What's New in v2.0
 
-## Prerequisites
+- **MCP Tool Bridge**: Per-request loopback MCP server lets Claude call tools natively. No prompt injection, no format hacks.
+- **Builtin tools**: `exec`, `read_file`, `write_file`, `edit_file`, `web_fetch` work out of the box.
+- **Dual mode**: Direct API mode (OAuth token refresh) with automatic CLI fallback.
+- **Windows support**: cmd.exe/PowerShell shell selection, path normalization, `windowsHide` on all spawns.
+- **Tool result streaming**: Tool calls and results surface in SSE streams as descriptive text deltas.
+- **Graceful lifecycle**: Safety timeouts on MCP bridges, global bridge tracking, clean shutdown.
 
-- **Python 3.10+**
-- **Claude Code CLI** installed and authenticated
-- **Active Claude Code subscription** (Pro or Max)
+## Quick Start
 
-### Installing Claude Code CLI
+### Prerequisites
+
+1. **Node.js 18+**
+2. **Claude CLI** installed and authenticated:
+   ```bash
+   npm install -g @anthropic-ai/claude-code
+   claude auth login
+   claude -p "hello" --output-format json   # verify it works
+   ```
+
+### Run
 
 ```bash
-npm install -g @anthropic-ai/claude-code
+git clone https://github.com/pieron-ai/claude-cli-proxy.git
+cd claude-cli-proxy
+node server.js          # starts on localhost:8082
+
+# Or with custom settings:
+PORT=8070 FORCE_CLI=1 MCP_TOOLS=1 node server.js
 ```
 
-Then authenticate:
+### Verify
 
 ```bash
-claude
-# Follow the OAuth flow in your browser
+# Health check
+curl http://localhost:8082/health
+
+# Simple request
+curl -s http://localhost:8082/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: any-value" \
+  -d '{
+    "model": "claude-sonnet-4-6",
+    "messages": [{"role": "user", "content": "Say hi!"}],
+    "stream": false
+  }'
+
+# With tools (MCP bridge auto-activates)
+curl -s http://localhost:8082/v1/messages \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-sonnet-4-6",
+    "messages": [{"role": "user", "content": "List files in the current directory"}],
+    "tools": [{"name": "exec", "description": "Run a command", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}],
+    "stream": false
+  }'
 ```
 
-Verify it works:
+## How the MCP Bridge Works
 
-```bash
-claude --print "Hello"
-```
+When a request includes `tools`, the proxy:
 
-## Installation
+1. Starts a per-request MCP HTTP server on `127.0.0.1` (random port)
+2. Writes a temp `mcp.json` config pointing Claude CLI at that server
+3. Spawns `claude -p --mcp-config /tmp/hermes-mcp-XXXXX/mcp.json`
+4. Claude CLI discovers and calls tools natively via MCP protocol
+5. Tool executors run locally (shell commands, file I/O, HTTP fetches)
+6. Bridge is cleaned up when the request completes
 
-### Option 1: Clone and run
+No tool schema injection into prompts. Claude Code already knows how to call MCP tools.
 
-```bash
-git clone https://github.com/buddy-pieron/claude-code-cli-proxy.git
-cd claude-code-cli-proxy
-pip install -r requirements.txt
-python server.py
-```
+### Builtin Tools
 
-### Option 2: pip install
+| Tool | Description |
+|---|---|
+| `exec` | Run shell commands (30s default, 5min max timeout) |
+| `read_file` | Read file contents with optional offset/limit |
+| `write_file` | Create or overwrite files |
+| `edit_file` | Find-and-replace in files (fails on ambiguous matches) |
+| `web_fetch` | HTTP(S) GET with redirect following (100KB limit) |
 
-```bash
-pip install git+https://github.com/buddy-pieron/claude-code-cli-proxy.git
-claude-code-proxy
-```
+Clients can pass their own tool definitions. Matching builtins use the client's schema but the local executor. Non-matching tools are accepted but return "not implemented" errors.
 
-### Option 3: Docker
-
-```bash
-docker build -t claude-code-cli-proxy .
-docker run -p 8070:8070 \
-  -v ~/.claude:/root/.claude \
-  claude-code-cli-proxy
-```
-
-> **Note:** Mount your `~/.claude` directory so the container can access your CLI credentials.
-
-## Configuration
-
-All configuration is via environment variables:
-
-| Variable | Default | Description |
-|---|---|---|
-| `CLAUDE_PROXY_HOST` | `127.0.0.1` | Bind address |
-| `CLAUDE_PROXY_PORT` | `8070` | Listen port |
-| `CLAUDE_PROXY_API_KEY` | *(empty)* | Optional Bearer token for auth |
-| `CLAUDE_BIN` | *(auto-detect)* | Path to `claude` binary |
-| `CLAUDE_PROXY_MAX_CONCURRENT` | `2` | Max concurrent CLI processes (2 for Max, 1 for Pro) |
-| `CLAUDE_PROXY_FIRST_CHUNK_TIMEOUT` | `180` | Seconds to wait for first CLI output |
-| `CLAUDE_PROXY_IDLE_TIMEOUT` | `120` | Seconds to wait between output chunks |
-
-Copy `.env.example` to `.env` to configure:
-
-```bash
-cp .env.example .env
-```
-
-## API Endpoints
+## API Reference
 
 ### `GET /health`
 
-Health check. Returns `{"status": "ok"}` when the CLI binary is found.
-
-### `GET /v1/models`
-
-Lists available Claude models:
-
-```json
-{
-  "object": "list",
-  "data": [
-    {"id": "claude-opus-4-7", "object": "model", "owned_by": "anthropic"},
-    {"id": "claude-sonnet-4-6", "object": "model", "owned_by": "anthropic"},
-    {"id": "claude-haiku-4-5-20251001", "object": "model", "owned_by": "anthropic"}
-  ]
-}
-```
-
-### `POST /v1/chat/completions`
-
-OpenAI-compatible chat completions. Supports streaming and non-streaming.
-
-```bash
-# Non-streaming
-curl http://localhost:8070/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "claude-sonnet-4-6",
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
-
-# Streaming
-curl http://localhost:8070/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "claude-sonnet-4-6",
-    "messages": [{"role": "user", "content": "Hello!"}],
-    "stream": true
-  }'
-```
+Returns proxy status, mode (direct/cli), MCP bridge state, and Claude CLI version.
 
 ### `POST /v1/messages`
 
-Anthropic Messages API format. Automatically translated to/from the OpenAI format internally.
+Standard Anthropic Messages API. Supports:
+- Streaming (`"stream": true`) and non-streaming
+- System prompts (top-level `system` field or `system` role in messages)
+- Multi-turn conversations (flattened to Human/Assistant format for CLI)
+- Tool use via MCP bridge (when `tools` array is present and `MCP_TOOLS=1`)
+- Model selection via `model` field
+
+### `GET /v1/models`
+
+Returns a stub list of supported Claude models for client auto-discovery.
+
+## Execution Modes
+
+### CLI Mode (default, recommended)
+
+Uses `claude -p` subprocess. Requests use your Max subscription. Zero API credits.
 
 ```bash
-curl http://localhost:8070/v1/messages \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "claude-sonnet-4-6",
-    "max_tokens": 1024,
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
+FORCE_CLI=1 node server.js
 ```
 
-## Error Handling
+### Direct Mode
 
-Non-streaming requests return proper HTTP error codes:
-
-| Code | Meaning |
-|---|---|
-| `401` | Invalid or missing API key |
-| `502` | Claude CLI returned an error |
-| `503` | Claude CLI binary not found |
-| `504` | CLI timed out (configurable via env vars) |
-
-Error response format:
-
-```json
-{
-  "error": {
-    "message": "stream idle timeout",
-    "type": "timeout_error",
-    "code": 504
-  }
-}
-```
-
-Streaming requests embed errors in the SSE stream as `[error] ...` content deltas, since the HTTP status is already sent.
-
-Non-streaming requests automatically retry once on timeout before returning an error.
-
-## Usage Examples
-
-### Python (OpenAI SDK)
-
-```python
-from openai import OpenAI
-
-client = OpenAI(
-    base_url="http://localhost:8070/v1",
-    api_key="not-needed",  # or your CLAUDE_PROXY_API_KEY
-)
-
-response = client.chat.completions.create(
-    model="claude-sonnet-4-6",
-    messages=[{"role": "user", "content": "Explain quantum computing in one paragraph"}],
-)
-print(response.choices[0].message.content)
-```
-
-### Python (streaming)
-
-```python
-stream = client.chat.completions.create(
-    model="claude-sonnet-4-6",
-    messages=[{"role": "user", "content": "Write a haiku about coding"}],
-    stream=True,
-)
-for chunk in stream:
-    if chunk.choices[0].delta.content:
-        print(chunk.choices[0].delta.content, end="")
-```
-
-### Cursor / Continue / Other IDEs
-
-Point your IDE's OpenAI-compatible API settings to:
-
-```
-Base URL: http://localhost:8070/v1
-API Key: (your CLAUDE_PROXY_API_KEY, or anything if auth is disabled)
-Model: claude-sonnet-4-6
-```
-
-### Open WebUI
-
-Add as an OpenAI-compatible connection:
-
-```
-URL: http://localhost:8070/v1
-Key: (your CLAUDE_PROXY_API_KEY or "none")
-```
-
-## Running as a Service
-
-### systemd (Linux)
-
-```ini
-# /etc/systemd/system/claude-code-proxy.service
-[Unit]
-Description=Claude Code CLI Proxy
-After=network.target
-
-[Service]
-Type=simple
-User=YOUR_USER
-WorkingDirectory=/path/to/claude-code-cli-proxy
-ExecStart=/usr/bin/python3 server.py
-Restart=on-failure
-Environment=CLAUDE_PROXY_PORT=8070
-Environment=CLAUDE_PROXY_MAX_CONCURRENT=2
-
-[Install]
-WantedBy=multi-user.target
-```
+Uses OAuth token to call `api.anthropic.com` directly. Supports native tool_use blocks. Falls back to CLI if token refresh fails.
 
 ```bash
-sudo systemctl enable --now claude-code-proxy
+node server.js   # auto-detects OAuth credentials
 ```
 
-### launchd (macOS)
+### Mode Priority
 
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.claude-code-cli-proxy</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/usr/bin/python3</string>
-        <string>/path/to/claude-code-cli-proxy/server.py</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-</dict>
-</plist>
-```
+1. If `FORCE_CLI=1`: always CLI mode
+2. If OAuth credentials found and valid: direct mode (auto-refreshes tokens)
+3. Fallback: CLI mode
 
-Save to `~/Library/LaunchAgents/com.claude-code-cli-proxy.plist` and load:
+## Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `8082` | Listen port |
+| `HOST` | `127.0.0.1` | Bind address (localhost only by default) |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `REQUEST_TIMEOUT_MS` | `120000` | Per-request timeout (ms) |
+| `FORCE_CLI` | `0` | Set to `1` to disable direct API mode |
+| `MCP_TOOLS` | `1` | Set to `0` to disable MCP tool bridge |
+| `CLAUDE_BIN` | auto-detect | Full path to `claude` binary |
+| `CLAUDE_ALLOW_TOOLS` | `1` | Set to `0` to disable CLI built-in tools |
+| `CLAUDE_CONFIG_DIR` | (default) | Override Claude CLI config/credentials directory |
+| `HERMES_CWD` | `$HOME` | Working directory for `exec` tool |
+| `HERMES_SHELL` | (auto) | Set to `powershell` on Windows to use PowerShell |
+
+## Running as a systemd Service
 
 ```bash
-launchctl load ~/Library/LaunchAgents/com.claude-code-cli-proxy.plist
+sudo cp claude-cli-proxy.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now claude-cli-proxy
+journalctl -u claude-cli-proxy -f
 ```
 
-## How Billing Works
+The included service file sets `FORCE_CLI=1`, `MCP_TOOLS=1`, binds to localhost, and runs as your user.
 
-Claude Code subscriptions include usage allowances:
-- **Pro ($20/mo):** Includes Opus, Sonnet, and Haiku usage
-- **Max ($100/mo):** Higher rate limits, more Opus access
-
-This proxy sends requests through the CLI, which uses your subscription's allowance. There are no additional API charges. If you hit your subscription's rate limit, requests will be queued or rejected by the CLI, and the proxy will return the error.
-
-## Image Support
-
-The proxy handles image content blocks (both OpenAI `image_url` and Anthropic `image` format). Base64-encoded images are saved to temp files and referenced in the prompt. The Claude CLI can read these files using its built-in file tools when running with `--dangerously-skip-permissions`.
-
-URL-referenced images are included as text references but cannot be fetched by the CLI directly.
-
-## Concurrency
-
-The proxy uses a semaphore to limit concurrent CLI processes (default: 2, matching Max subscription limits). Set `CLAUDE_PROXY_MAX_CONCURRENT=1` for Pro subscriptions. Requests exceeding the limit are queued, not rejected.
-
-## Security Notes
-
-- The proxy binds to `127.0.0.1` by default (localhost only). If you expose it on `0.0.0.0`, set `CLAUDE_PROXY_API_KEY` to prevent unauthorized access.
-- The `claude` CLI runs with `--dangerously-skip-permissions` for non-interactive operation. This means the CLI can read/write files in allowed directories. The default allowed directories are `/tmp` and your home directory.
-- Do not expose this proxy to the public internet without authentication.
-
-## Limitations
-
-- **Single-turn only.** The CLI starts fresh for each request. There is no persistent conversation state between API calls (conversation history is passed in the messages array each time, like any stateless API).
-- **No tool use passthrough.** The CLI's built-in tools (file editing, bash, etc.) are available to the model during execution, but tool_calls are not exposed in the API response. The model's final text response is what you get.
-- **Rate limits.** Bound by your Claude Code subscription's rate limits, not API rate limits.
-
-## Running Tests
+## Testing
 
 ```bash
-pip install pytest pytest-asyncio httpx
-pytest tests/ -v
+# Unit tests only (no server required):
+node test/run-tests.js --unit
+
+# Integration tests (requires running server + authenticated Claude CLI):
+node server.js &
+node test/run-tests.js --integration
+
+# All tests:
+node test/run-tests.js
 ```
+
+## Architecture
+
+```
+server.js                 HTTP server, routing, request dispatch
+lib/
+  claude.js               Binary discovery, arg building, subprocess management
+  translate.js            Request/response format translation (API <-> CLI)
+  oauth-proxy.js          OAuth token management and direct API forwarding
+  mcp-bridge.js           Per-request MCP loopback HTTP server (JSON-RPC 2.0)
+  mcp-config.js           Temp MCP config file management
+  tool-executors.js       Local tool implementations (exec, file ops, web)
+test/
+  run-tests.js            Unit + integration test suite
+claude-cli-proxy.service  systemd service unit
+```
+
+### Request Flow (CLI + Tools)
+
+```
+POST /v1/messages (with tools)
+  |
+  +-> mergeTools()           Combine request tools with builtins
+  +-> createMcpBridge()      Start MCP server on 127.0.0.1:random
+  +-> writeMcpConfig()       Write temp mcp.json with port + auth token
+  +-> claude -p              --mcp-config /tmp/.../mcp.json
+  |     |                    --allowedTools mcp__hermes__*
+  |     +-> MCP tools/list   Claude discovers available tools
+  |     +-> MCP tools/call   Claude calls tools, executor runs locally
+  |     +-> ... (loop)       Claude may call multiple tools
+  |     +-> final response   Text result returned
+  +-> cleanup                Remove temp config, close MCP server
+```
+
+## Security
+
+- Listens on `127.0.0.1` only (not network-accessible by default)
+- The `x-api-key` / `Authorization` header is accepted but not validated (no auth on proxy itself)
+- MCP bridge uses per-request random bearer tokens on loopback
+- Do not expose this proxy to untrusted networks
+- The systemd service uses `PrivateTmp=true` and `NoNewPrivileges=true`
+- `exec` tool output is capped at 50KB, `web_fetch` at 100KB
+
+## Known Limitations
+
+- **Subprocess latency**: Each request spawns a new `claude` process. 1-3s cold start before first token.
+- **`max_tokens` not enforced**: Claude CLI doesn't expose a `--max-tokens` flag. The field is accepted but ignored.
+- **Rate limits**: Max plan has token-based rate limits for human-paced usage. High-frequency automation may hit 429s.
+- **Tool results in streams**: Tool calls/results appear as `[Calling tool: ...]` / `[Tool result: ...]` text deltas, not native `tool_use` blocks (limitation of CLI mode).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT

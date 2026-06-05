@@ -1,0 +1,17 @@
+{
+  "name": "claude-cli-proxy",
+  "version": "2.0.0",
+  "description": "Local HTTP proxy: Anthropic Messages API -> claude -p with MCP tool bridge. Use your Max subscription from any client.",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "PORT=8082 node --watch server.js",
+    "test": "node test/run-tests.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": ["claude", "anthropic", "proxy", "cli"],
+  "license": "MIT"
+}
