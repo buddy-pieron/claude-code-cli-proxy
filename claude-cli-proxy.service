@@ -16,6 +16,7 @@ Environment=PORT=8082
 Environment=HOST=127.0.0.1
 Environment=LOG_LEVEL=info
 Environment=REQUEST_TIMEOUT_MS=120000
+Environment=SUPPRESS_TOOL_TEXT=1
 
 # If claude is installed in a non-standard location, set CLAUDE_BIN here:
 # Environment=CLAUDE_BIN=/home/cb/.local/bin/claude

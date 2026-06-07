@@ -1,46 +1,36 @@
 # Claude CLI Proxy
 
-A local HTTP server that wraps `claude -p` as a standard **Anthropic Messages API** endpoint. Use your Claude Max subscription ($200/mo, unlimited tokens) from any tool that speaks the Anthropic API: OpenClaw, Roo Code, Cursor, custom agents, etc.
-
-**v2.0** adds an MCP loopback bridge so Claude can call tools (exec, file ops, web fetch) natively through the CLI, with zero API credits.
+A local HTTP server that translates **Anthropic Messages API** requests into `claude -p` subprocess calls. Lets you use your Claude Max subscription ($200/mo) via any tool that speaks the Anthropic API — including OpenClaw, Roo Code, Cursor, etc.
 
 ```
-Your app              Claude CLI Proxy               Claude CLI            Anthropic
-POST /v1/messages  ──────────────────────────►  claude -p "<prompt>"  ──────► api.anthropic.com
-                   ◄──────────────────────────  stream-json output    ◄──────  (via OAuth)
-Anthropic API fmt  stream-json -> SSE/JSON       + MCP tool calls
+Your app          Claude CLI Proxy           Claude CLI            Anthropic
+POST /v1/messages  ──────────────────────►  claude -p "<prompt>"  ──────► api.anthropic.com
+                   ◄──────────────────────  stream-json output    ◄──────  (via OAuth)
+Anthropic API fmt  stream-json → SSE/JSON   Anthropic API fmt
 ```
 
-## What's New in v2.0
-
-- **MCP Tool Bridge**: Per-request loopback MCP server lets Claude call tools natively. No prompt injection, no format hacks.
-- **Builtin tools**: `exec`, `read_file`, `write_file`, `edit_file`, `web_fetch` work out of the box.
-- **Dual mode**: Direct API mode (OAuth token refresh) with automatic CLI fallback.
-- **Windows support**: cmd.exe/PowerShell shell selection, path normalization, `windowsHide` on all spawns.
-- **Tool result streaming**: Tool calls and results surface in SSE streams as descriptive text deltas.
-- **Graceful lifecycle**: Safety timeouts on MCP bridges, global bridge tracking, clean shutdown.
+---
 
 ## Quick Start
 
 ### Prerequisites
 
-1. **Node.js 18+**
-2. **Claude CLI** installed and authenticated:
+1. **Node.js 18+** — the proxy uses ES modules and `crypto.randomUUID()`
+2. **Claude CLI** — installed and authenticated:
    ```bash
    npm install -g @anthropic-ai/claude-code
-   claude auth login
-   claude -p "hello" --output-format json   # verify it works
+   claude auth login           # Opens browser for OAuth
+   claude -p "hello" --output-format json   # Verify it works
    ```
 
-### Run
+### Run the proxy
 
 ```bash
-git clone https://github.com/pieron-ai/claude-cli-proxy.git
-cd claude-cli-proxy
-node server.js          # starts on localhost:8082
+cd ~/clawd/scripts/claude-cli-proxy
+node server.js          # Starts on localhost:8082
 
 # Or with custom settings:
-PORT=8070 FORCE_CLI=1 MCP_TOOLS=1 node server.js
+PORT=8082 LOG_LEVEL=debug node server.js
 ```
 
 ### Verify
@@ -54,116 +44,164 @@ curl -s http://localhost:8082/v1/messages \
   -H "Content-Type: application/json" \
   -H "x-api-key: any-value" \
   -d '{
-    "model": "claude-sonnet-4-6",
+    "model": "claude-haiku-3-5",
     "messages": [{"role": "user", "content": "Say hi!"}],
-    "stream": false
-  }'
-
-# With tools (MCP bridge auto-activates)
-curl -s http://localhost:8082/v1/messages \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "claude-sonnet-4-6",
-    "messages": [{"role": "user", "content": "List files in the current directory"}],
-    "tools": [{"name": "exec", "description": "Run a command", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}],
     "stream": false
   }'
 ```
 
-## How the MCP Bridge Works
-
-When a request includes `tools`, the proxy:
-
-1. Starts a per-request MCP HTTP server on `127.0.0.1` (random port)
-2. Writes a temp `mcp.json` config pointing Claude CLI at that server
-3. Spawns `claude -p --mcp-config /tmp/hermes-mcp-XXXXX/mcp.json`
-4. Claude CLI discovers and calls tools natively via MCP protocol
-5. Tool executors run locally (shell commands, file I/O, HTTP fetches)
-6. Bridge is cleaned up when the request completes
-
-No tool schema injection into prompts. Claude Code already knows how to call MCP tools.
-
-### Builtin Tools
-
-| Tool | Description |
-|---|---|
-| `exec` | Run shell commands (30s default, 5min max timeout) |
-| `read_file` | Read file contents with optional offset/limit |
-| `write_file` | Create or overwrite files |
-| `edit_file` | Find-and-replace in files (fails on ambiguous matches) |
-| `web_fetch` | HTTP(S) GET with redirect following (100KB limit) |
-
-Clients can pass their own tool definitions. Matching builtins use the client's schema but the local executor. Non-matching tools are accepted but return "not implemented" errors.
+---
 
 ## API Reference
 
 ### `GET /health`
 
-Returns proxy status, mode (direct/cli), MCP bridge state, and Claude CLI version.
+Returns proxy status and Claude CLI version.
+
+**Response 200 (OK):**
+```json
+{
+  "status": "ok",
+  "proxy": "claude-cli-proxy",
+  "version": "1.0.0",
+  "claude_version": "2.1.47 (Claude Code)",
+  "timestamp": "2026-02-19T15:00:00.000Z"
+}
+```
+
+**Response 503 (CLI not found):**
+```json
+{
+  "status": "degraded",
+  "error": "claude_cli_not_found",
+  "install_hint": "npm install -g @anthropic-ai/claude-code && claude auth login"
+}
+```
+
+---
 
 ### `POST /v1/messages`
 
-Standard Anthropic Messages API. Supports:
-- Streaming (`"stream": true`) and non-streaming
-- System prompts (top-level `system` field or `system` role in messages)
-- Multi-turn conversations (flattened to Human/Assistant format for CLI)
-- Tool use via MCP bridge (when `tools` array is present and `MCP_TOOLS=1`)
-- Model selection via `model` field
+Anthropic Messages API — compatible with any standard client.
+
+**Request:**
+```json
+{
+  "model": "claude-opus-4-6",
+  "messages": [
+    {"role": "user", "content": "What is the capital of France?"}
+  ],
+  "system": "You are a helpful geography expert.",
+  "max_tokens": 1024,
+  "stream": false
+}
+```
+
+**Response (non-streaming):**
+```json
+{
+  "id": "msg_abc123",
+  "type": "message",
+  "role": "assistant",
+  "content": [{"type": "text", "text": "The capital of France is Paris."}],
+  "model": "claude-opus-4-6",
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {"input_tokens": 25, "output_tokens": 8}
+}
+```
+
+**Response (streaming `"stream": true`):** Server-Sent Events in Anthropic format:
+```
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_...","role":"assistant",...}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"The capital"}}
+
+...more deltas...
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8}}
+
+event: message_stop
+data: {"type":"message_stop"}
+```
+
+---
 
 ### `GET /v1/models`
 
-Returns a stub list of supported Claude models for client auto-discovery.
+Returns a list of supported Claude models (stub list for client compatibility).
 
-## Execution Modes
-
-### CLI Mode (default, recommended)
-
-Uses `claude -p` subprocess. Requests use your Max subscription. Zero API credits.
-
-```bash
-FORCE_CLI=1 node server.js
-```
-
-### Direct Mode
-
-Uses OAuth token to call `api.anthropic.com` directly. Supports native tool_use blocks. Falls back to CLI if token refresh fails.
-
-```bash
-node server.js   # auto-detects OAuth credentials
-```
-
-### Mode Priority
-
-1. If `FORCE_CLI=1`: always CLI mode
-2. If OAuth credentials found and valid: direct mode (auto-refreshes tokens)
-3. Fallback: CLI mode
+---
 
 ## Configuration
+
+All settings via environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
 | `PORT` | `8082` | Listen port |
 | `HOST` | `127.0.0.1` | Bind address (localhost only by default) |
-| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
-| `REQUEST_TIMEOUT_MS` | `120000` | Per-request timeout (ms) |
-| `FORCE_CLI` | `0` | Set to `1` to disable direct API mode |
-| `MCP_TOOLS` | `1` | Set to `0` to disable MCP tool bridge |
+| `LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error` |
+| `REQUEST_TIMEOUT_MS` | `120000` | Per-request timeout in ms |
 | `CLAUDE_BIN` | auto-detect | Full path to `claude` binary |
-| `CLAUDE_ALLOW_TOOLS` | `1` | Set to `0` to disable CLI built-in tools |
-| `CLAUDE_CONFIG_DIR` | (default) | Override Claude CLI config/credentials directory |
-| `HERMES_CWD` | `$HOME` | Working directory for `exec` tool |
-| `HERMES_SHELL` | (auto) | Set to `powershell` on Windows to use PowerShell |
+| `SUPPRESS_TOOL_TEXT` | `0` | Set to `1` to hide `[Calling tool: ...]` and `[Tool result: ...]` text from streamed responses. Tool calls still execute normally. |
+
+---
+
+## OpenClaw Integration
+
+Point OpenClaw's Anthropic provider at the proxy:
+
+```json
+// ~/.openclaw/openclaw.json — edit the anthropic provider entry:
+{
+  "providers": {
+    "anthropic-via-cli": {
+      "type": "anthropic",
+      "baseUrl": "http://127.0.0.1:8082",
+      "apiKey": "local-proxy-no-auth-needed"
+    }
+  }
+}
+```
+
+**⚠ Ask Jack before modifying OpenClaw config.** This is documented as a reference only.
+
+---
 
 ## Running as a systemd Service
 
 ```bash
+# Copy service file
 sudo cp claude-cli-proxy.service /etc/systemd/system/
+
+# Enable and start
 sudo systemctl daemon-reload
-sudo systemctl enable --now claude-cli-proxy
+sudo systemctl enable claude-cli-proxy
+sudo systemctl start claude-cli-proxy
+
+# Check status / logs
+sudo systemctl status claude-cli-proxy
 journalctl -u claude-cli-proxy -f
 ```
 
-The included service file sets `FORCE_CLI=1`, `MCP_TOOLS=1`, binds to localhost, and runs as your user.
+**Optional env overrides file** (loaded by service if exists):
+```bash
+# /home/cb/.config/claude-cli-proxy/env
+LOG_LEVEL=debug
+CLAUDE_BIN=/home/cb/.local/bin/claude
+```
+
+---
 
 ## Testing
 
@@ -179,185 +217,110 @@ node test/run-tests.js --integration
 node test/run-tests.js
 ```
 
+---
+
+## Limitations & Known Issues
+
+### ⚠ Tool Use (Function Calling)
+
+**Partial support.** The Anthropic Messages API supports passing `tools` (custom function definitions) and expects `tool_use` content blocks in responses. The Claude CLI doesn't accept custom tool definitions — its `--allowedTools` flag controls access to **built-in** tools (Bash, Edit, Read, etc.), not custom API tools.
+
+**Current behavior:**
+- If `tools` are in the request, a warning is logged
+- The request proceeds as a plain text prompt (tools are stripped)
+- The response will be text, not `tool_use` blocks
+- Clients that depend on structured tool calls will not work correctly
+
+**Suppressing tool output text:** By default, when Claude uses its built-in tools (Bash, Read, Edit, etc.), the proxy injects `[Calling tool: ToolName({...})]` and `[Tool result: ...]` text into the response stream. This is useful for debugging but noisy for end-user-facing integrations (e.g. chat bots). Set `SUPPRESS_TOOL_TEXT=1` to suppress this text while keeping tool execution working normally.
+
+**Workaround options (not yet implemented):**
+1. **Prompt-inject tool schema**: Insert tool definitions into the system prompt + instruct the model to respond with JSON. Unreliable.
+2. **Use Anthropic Agent SDK**: The Python/TS SDK may support OAuth auth for programmatic tool calls. Worth investigating.
+3. **Keep tool use on direct API key**: Route tool-heavy requests to the Anthropic API directly, use this proxy only for plain text requests.
+
+### ⚠ `max_tokens` Not Enforced
+
+The Claude CLI doesn't expose a `--max-tokens` flag. The `max_tokens` field in requests is silently ignored. The model will respond at its natural length (constrained by its internal limits and the Max plan).
+
+### ⚠ Subprocess Latency
+
+Each request spawns a new `claude` process. Cold-start latency is typically **1–3 seconds** before the first token. This is inherent to the subprocess approach. High-frequency request workloads will be significantly slower than the direct API.
+
+### ⚠ Rate Limits
+
+The Claude Max plan has **token-based rate limits** designed for human-paced coding sessions. Automated pipelines sending many requests per minute may hit rate limits. The proxy returns HTTP 429 on rate limit errors.
+
+### ✅ Multi-Turn Conversations
+
+Supported via conversation history injection: the full `messages` array is flattened into a `Human:/Assistant:` formatted prompt. The CLI sees the full context on each call. Session resumption (`--resume`) is not used — each call is stateless.
+
+### ✅ System Prompts
+
+Fully supported via `--system-prompt` flag. The system prompt from the API request replaces Claude Code's default system prompt.
+
+### ✅ Model Selection
+
+Supported via `--model` flag. Pass full model names (`claude-opus-4-6`) or short aliases (`opus`, `sonnet`, `haiku`).
+
+---
+
 ## Architecture
 
 ```
-server.js                 HTTP server, routing, request dispatch
+server.js               — HTTP server, routing, request handling
 lib/
-  claude.js               Binary discovery, arg building, subprocess management
-  translate.js            Request/response format translation (API <-> CLI)
-  oauth-proxy.js          OAuth token management and direct API forwarding
-  mcp-bridge.js           Per-request MCP loopback HTTP server (JSON-RPC 2.0)
-  mcp-config.js           Temp MCP config file management
-  tool-executors.js       Local tool implementations (exec, file ops, web)
+  claude.js             — Binary discovery, arg building, subprocess management
+  translate.js          — Request/response translation between API formats
+  StreamTranslator      — Stateful converter: CLI stream-json → Anthropic SSE events
 test/
-  run-tests.js            Unit + integration test suite
-claude-cli-proxy.service  systemd service unit
+  run-tests.js          — Unit + integration test suite
+claude-cli-proxy.service — systemd service unit
+README.md               — This file
 ```
 
-### Request Flow (CLI + Tools)
+### Message Format Translation
 
 ```
-POST /v1/messages (with tools)
-  |
-  +-> mergeTools()           Combine request tools with builtins
-  +-> createMcpBridge()      Start MCP server on 127.0.0.1:random
-  +-> writeMcpConfig()       Write temp mcp.json with port + auth token
-  +-> claude -p              --mcp-config /tmp/.../mcp.json
-  |     |                    --allowedTools mcp__hermes__*
-  |     +-> MCP tools/list   Claude discovers available tools
-  |     +-> MCP tools/call   Claude calls tools, executor runs locally
-  |     +-> ... (loop)       Claude may call multiple tools
-  |     +-> final response   Text result returned
-  +-> cleanup                Remove temp config, close MCP server
+Anthropic API request body:
+{
+  model: "claude-haiku-3-5",
+  system: "You are helpful.",
+  messages: [
+    { role: "user", content: "Hello" }
+  ],
+  stream: true
+}
+
+↓ translateRequest()
+
+CLI invocation:
+claude -p
+  --output-format stream-json
+  --include-partial-messages
+  --system-prompt "You are helpful."
+  --model claude-haiku-3-5
+  --no-session-persistence
+< stdin: "Hello"
+
+↓ StreamTranslator processes NDJSON output
+
+SSE stream → client
 ```
+
+---
 
 ## Security
 
-- Listens on `127.0.0.1` only (not network-accessible by default)
-- The `x-api-key` / `Authorization` header is accepted but not validated (no auth on proxy itself)
-- MCP bridge uses per-request random bearer tokens on loopback
-- Do not expose this proxy to untrusted networks
+- Listens on `127.0.0.1` only (not accessible from network by default)
+- The `x-api-key` / `Authorization` header is accepted but ignored (no auth on the proxy itself)
+- Do not expose this proxy to an untrusted network — it would allow anyone to use your Claude subscription
 - The systemd service uses `PrivateTmp=true` and `NoNewPrivileges=true`
-- `exec` tool output is capped at 50KB, `web_fetch` at 100KB
 
-## Using with Hermes Agent
+---
 
-[Hermes](https://github.com/hermes-ai) is an AI agent framework with Telegram, Discord, and desktop interfaces. The proxy lets Hermes use your Claude Max subscription instead of burning API credits, with full tool support via the MCP bridge.
+## References
 
-### Hermes Server (Linux/VM)
-
-1. **Install the proxy** on the same machine as Hermes:
-
-   ```bash
-   git clone https://github.com/buddy-pieron/claude-code-cli-proxy.git
-   cd claude-code-cli-proxy
-   ```
-
-2. **Authenticate Claude CLI:**
-
-   ```bash
-   npm install -g @anthropic-ai/claude-code
-   claude auth login    # follow the OAuth flow
-   claude -p "hello" --output-format json   # verify
-   ```
-
-3. **Start the proxy** (port 8070 is Hermes convention):
-
-   ```bash
-   PORT=8070 FORCE_CLI=1 MCP_TOOLS=1 node server.js
-   ```
-
-4. **Configure Hermes** (`config.yaml` or your model provider config):
-
-   ```yaml
-   model:
-     provider: custom
-     default: claude-sonnet-4-6
-     api_mode: anthropic_messages    # critical: not chat_completions
-
-   custom_providers:
-     claude-local:
-       base_url: http://localhost:8070   # no trailing /v1
-       api_key: not-used
-       api_mode: anthropic_messages
-       models:
-         - claude-sonnet-4-6
-         - claude-opus-4-6
-   ```
-
-   **Common mistakes:**
-   - Setting `base_url` to `http://localhost:8070/v1` creates double-path requests (`/v1/v1/messages`). Hermes appends `/v1/messages` automatically in `anthropic_messages` mode.
-   - Leaving `api_mode` as `chat_completions` sends OpenAI-format requests the proxy can't parse.
-
-5. **Run as a service** (recommended):
-
-   ```bash
-   sudo cp claude-cli-proxy.service /etc/systemd/system/
-   # Edit the service file to set PORT=8070 and your user
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now claude-cli-proxy
-   ```
-
-### Hermes Desktop (Windows)
-
-1. **Install Node.js 18+** from https://nodejs.org
-
-2. **Install and authenticate Claude CLI:**
-
-   ```powershell
-   npm install -g @anthropic-ai/claude-code
-   claude auth login
-   ```
-
-3. **Clone and run the proxy:**
-
-   ```powershell
-   git clone https://github.com/buddy-pieron/claude-code-cli-proxy.git
-   cd claude-code-cli-proxy
-
-   # PowerShell (recommended for tool execution):
-   $env:PORT="8070"; $env:FORCE_CLI="1"; $env:MCP_TOOLS="1"; $env:HERMES_SHELL="powershell"; node server.js
-
-   # Or cmd.exe:
-   set PORT=8070 && set FORCE_CLI=1 && set MCP_TOOLS=1 && node server.js
-   ```
-
-4. **Point Hermes Desktop** at `http://localhost:8070` with `api_mode: anthropic_messages`.
-
-5. **Run on startup** (optional): Create a scheduled task or use PM2:
-
-   ```powershell
-   npm install -g pm2
-   pm2 start server.js --name claude-proxy -- --port 8070
-   pm2 startup    # generates a startup script
-   pm2 save
-   ```
-
-### Hermes Tool Integration
-
-When Hermes sends tool definitions in the request, the proxy automatically activates the MCP bridge. Claude calls tools natively through MCP, no prompt injection needed.
-
-**Builtin tools** (work out of the box, no Hermes config needed):
-- `exec` - shell commands (bash on Linux, cmd/PowerShell on Windows)
-- `read_file` / `write_file` / `edit_file` - file operations
-- `web_fetch` - HTTP GET requests
-
-**Custom Hermes tools**: If Hermes sends tool definitions that match a builtin name, the proxy uses the Hermes-provided schema but the local executor. Unknown tools are accepted but return "not implemented" until Hermes callback support is added.
-
-### Verifying the Integration
-
-```bash
-# 1. Check proxy health
-curl http://localhost:8070/health
-
-# 2. Check Hermes can reach the proxy
-# Look for POST /v1/messages in proxy logs (LOG_LEVEL=debug for verbose output)
-
-# 3. Test tool execution
-curl -s http://localhost:8070/v1/messages \
-  -H "Content-Type: application/json" \
-  -d '{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"What OS is this? Use the exec tool to run uname -a"}],"tools":[{"name":"exec","description":"Run a command","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],"stream":false}'
-```
-
-### Troubleshooting
-
-| Problem | Fix |
-|---|---|
-| `404 /v1/v1/messages` | Remove `/v1` from `base_url`. Use `http://localhost:8070`, not `http://localhost:8070/v1` |
-| `400 Invalid JSON body` | Set `api_mode: anthropic_messages` in Hermes config, not `chat_completions` |
-| `503 claude_cli_not_found` | Install Claude CLI: `npm install -g @anthropic-ai/claude-code` |
-| `authentication_error` | Run `claude auth login` to refresh OAuth token |
-| `rate_limit_error` / 429 | Max plan rate limit hit. Space out requests or add delay between turns |
-| Tools not executing | Verify `MCP_TOOLS=1` is set (default). Check proxy logs for `[MCP]` messages |
-
-## Known Limitations
-
-- **Subprocess latency**: Each request spawns a new `claude` process. 1-3s cold start before first token.
-- **`max_tokens` not enforced**: Claude CLI doesn't expose a `--max-tokens` flag. The field is accepted but ignored.
-- **Rate limits**: Max plan has token-based rate limits for human-paced usage. High-frequency automation may hit 429s.
-- **Tool results in streams**: Tool calls/results appear as `[Calling tool: ...]` / `[Tool result: ...]` text deltas, not native `tool_use` blocks (limitation of CLI mode).
-
-## License
-
-MIT
+- [Claude Code `-p` mode docs](https://docs.claude.ai/en/docs/claude-code/cli-reference)
+- [Roo Code Claude Code Provider](https://docs.roocode.com/providers/claude-code) — the gold standard for this approach
+- [Anthropic Messages API](https://docs.anthropic.com/en/api/messages)
+- Research report: `~/clawd/projects/research/claude-cli-proxy.md`
