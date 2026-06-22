@@ -49,6 +49,7 @@ const REQUEST_TIMEOUT_MS = parseInt(process.env.REQUEST_TIMEOUT_MS || '120000');
 const LOG_LEVEL = process.env.LOG_LEVEL || 'info'; // 'debug' | 'info' | 'warn' | 'error'
 const FORCE_CLI = process.env.FORCE_CLI === '1';   // Set FORCE_CLI=1 to disable direct mode
 const MCP_TOOLS = (process.env.MCP_TOOLS ?? '1') !== '0'; // Set MCP_TOOLS=0 to disable MCP bridge
+const TOOL_BLOCKLIST = (process.env.TOOL_BLOCKLIST || '').split(',').map(s => s.trim()).filter(Boolean);
 
 // ─── Logging ──────────────────────────────────────────────────────────────────
 
@@ -770,7 +771,7 @@ async function router(req, res) {
     return sendJson(res, 200, {
       object: 'list',
       data: [
-        { id: 'claude-opus-4-6',    object: 'model', owned_by: 'anthropic' },
+        { id: 'claude-opus-4-8',    object: 'model', owned_by: 'anthropic' },
         { id: 'claude-sonnet-4-5',  object: 'model', owned_by: 'anthropic' },
         { id: 'claude-haiku-3-5',   object: 'model', owned_by: 'anthropic' },
         { id: 'claude-opus-4',      object: 'model', owned_by: 'anthropic' },
@@ -862,7 +863,11 @@ function shutdown(signal) {
     log('info', 'Server closed.');
     process.exit(0);
   });
-  setTimeout(() => process.exit(1), 5000);
+  server.closeIdleConnections();
+  setTimeout(() => {
+    server.closeAllConnections();
+    process.exit(1);
+  }, 5000);
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
