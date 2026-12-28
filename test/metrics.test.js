@@ -1,0 +1,63 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { openMetrics } from '../lib/metrics.js';
+
+test('metrics disabled by default, never exposed on a public bind', async () => {
+  assert.equal(await openMetrics({}, '0.0.0.0', 80), undefined);
+  await assert.rejects(openMetrics({ METRICS_DB: '/tmp/unused', METRICS_PASSWORD: 'x'.repeat(32) }, '0.0.0.0', 80));
+});
+
+test('counts a close once, distinguishes SSE failure, cancellation and missing usage', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'metrics-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'db');
+  const password = 'unique-test-password';
+  const env = { METRICS_DB: path, METRICS_PASSWORD: password };
+  const metrics = await openMetrics(env, '127.0.0.1', 8082);
+  assert.equal(env.METRICS_PASSWORD, undefined);
+  const start = () => {
+    const res = Object.assign(new EventEmitter(), { writableFinished: true, statusCode: 200 });
+    metrics.observe(res);
+    res.sample.model = 'private-data';
+    return res;
+  };
+  const stream = start();
+  for (const chunk of [
+    'data: {"type":"message_sta', 'rt","message":{"usage":{"input_tokens":0}}}\r\n',
+    'data: {"type":"message_delta","usage":{"output_tokens":2}}\n',
+    'data: {"type":"message_delta","usage":{"output_tokens":9}}\ndata: {"type":"error"}\n',
+  ]) stream.sample.observeSse(Buffer.from(chunk));
+  stream.emit('close');
+  stream.emit('close');
+  const aborted = start();
+  aborted.writableFinished = false;
+  aborted.emit('close');
+  const headers = { host: '127.0.0.1:8082' };
+  const res = {
+    setHeader() {}, writeHead(status) { this.status = status; }, end(text) { this.text = text; },
+  };
+  const get = path => metrics.serve({ method: 'GET', headers }, res, new URL(path, 'http://localhost'));
+  await get('/metrics');
+  assert.equal(res.status, 401);
+  headers.authorization = 'Basic ' + Buffer.from('metrics:' + password).toString('base64');
+  await get('/metrics?bucket=invalid');
+  assert.equal(res.status, 400);
+  await get('/metrics?bucket=day');
+  assert.equal(res.status, 200);
+  const rows = JSON.parse(res.text).rows;
+  assert.equal(rows.reduce((s, r) => s + r.errors, 0), 2);
+  const measured = rows.find(r => r.measured_requests === 1);
+  assert.equal(measured.input_tokens, 0);
+  assert.equal(measured.output_tokens, 9);
+  assert.equal(measured.model, 'other');
+  assert(!readFileSync(path).includes('private-data'));
+  await get('/dashboard');
+  assert.equal(res.status, 404);
+  headers['sec-fetch-site'] = 'cross-site';
+  await get('/metrics');
+  assert.equal(res.status, 403);
+});
