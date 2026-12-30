@@ -157,6 +157,59 @@ All settings via environment variables:
 
 ---
 
+## Local request metrics
+
+With Node 22.13+ (built-in SQLite), start the proxy on loopback with a dedicated file.
+Without `METRICS_DB` there is no collection, no new endpoint and no change to the Node minimum.
+
+```sh
+umask 077
+mkdir -p "$HOME/.proxy-stats"
+export METRICS_DB="$HOME/.proxy-stats/metrics.db"
+export METRICS_PASSWORD="$(openssl rand -hex 24)"
+HOST=127.0.0.1 node server.js
+```
+
+Send normal messages, stop the proxy if needed to change settings, and query it while running
+from a shell with the same password. Use HTTP Basic username `metrics`. Keep this process local,
+with no public forwarding or reverse proxy.
+
+```sh
+curl -u "metrics:$METRICS_PASSWORD" http://127.0.0.1:8082/metrics
+curl -u "metrics:$METRICS_PASSWORD" 'http://127.0.0.1:8082/metrics?bucket=day'
+```
+
+Rows group the last 50,000 completed requests by UTC hour (or day) and requested model.
+Unrecognized labels are grouped as `other`. Latency includes streaming to completion.
+HTTP errors, observed stream failures and disconnects (499) count towards `error_rate` (0–1).
+Only reported input/output counts are summed. Missing values remain null when nobody reported
+that field. `measured_requests` counts calls with both values. No cache adjustments, billing
+estimates, prompt text, responses or credentials are stored in the metrics database.
+Writes are best effort. The proxy keeps serving if the file is locked.
+
+### Optional dashboard
+
+For an interactive view, run a separate local FlashBoard 0.8.1 service with read access to the
+same absolute SQLite path. Configure `PUBLIC_APP_URL=http://127.0.0.1:4170` and
+`EMBED_PARENT_ORIGINS=["http://127.0.0.1:8082"]` on that service. After the first metrics
+startup, stop the proxy. In a trusted setup shell, supply the service admin token only to the
+one-time provisioning command. Keep the generated file outside the checkout.
+
+```sh
+export METRICS_ORIGIN=http://127.0.0.1:4170
+ADMIN_TOKEN="$SETUP_TOKEN" node examples/usage-dashboard.js "$HOME/.proxy-stats/viewer.env"
+unset SETUP_TOKEN ADMIN_TOKEN
+node --env-file="$HOME/.proxy-stats/viewer.env" server.js
+```
+
+Visit `http://127.0.0.1:8082/dashboard` directly and use the metrics login. Each page load requests
+a five-minute read-only session. The setup creates a one-hour issuer scoped to embed creation on
+this connection. Replace `METRICS_ISSUER` with a fresh scoped credential and restart to renew.
+If the service is offline or the grant expires, the dashboard returns 503. JSON metrics and
+messages stay local. To remove the integration, omit the env file and revoke the grant.
+
+Run `node --test test/metrics.test.js` on Node 22.13+ for the collection and access checks.
+
 ## OpenClaw Integration
 
 Point OpenClaw's Anthropic provider at the proxy:

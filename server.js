@@ -37,6 +37,7 @@ import {
   getTokenInfo as oauthGetTokenInfo,
 } from './lib/oauth-proxy.js';
 
+import { openMetrics } from './lib/metrics.js';
 import { createMcpBridge, getActiveBridgeCount, closeAllBridges } from './lib/mcp-bridge.js';
 import { writeMcpConfig } from './lib/mcp-config.js';
 import { BUILTIN_TOOLS, resolveExecutor } from './lib/tool-executors.js';
@@ -45,6 +46,7 @@ import { BUILTIN_TOOLS, resolveExecutor } from './lib/tool-executors.js';
 
 const PORT = parseInt(process.env.PORT || '8082');
 const HOST = process.env.HOST || '127.0.0.1';
+const metrics = await openMetrics(process.env, HOST, PORT);
 const REQUEST_TIMEOUT_MS = parseInt(process.env.REQUEST_TIMEOUT_MS || '120000');
 const LOG_LEVEL = process.env.LOG_LEVEL || 'info'; // 'debug' | 'info' | 'warn' | 'error'
 const FORCE_CLI = process.env.FORCE_CLI === '1';   // Set FORCE_CLI=1 to disable direct mode
@@ -178,6 +180,7 @@ async function handleMessages(req, res) {
     return sendError(res, err);
   }
 
+  if (res.sample) res.sample.model = body?.model;
   log('debug', 'POST /v1/messages', {
     model: body.model,
     stream: body.stream,
@@ -232,6 +235,7 @@ async function handleDirectMessages(req, res, body) {
       await oauthForwardStreamingRequest(body, res);
       log('info', `[DIRECT] streaming complete | model=${model}`);
     } catch (err) {
+      if (res.sample) res.sample.failed = true;
       log('error', `[DIRECT] streaming error: ${err.message}`);
       // If headers not yet sent, send a proper error response
       if (!res.headersSent) {
@@ -255,6 +259,7 @@ async function handleDirectMessages(req, res, body) {
         responseHeaders[key] = value;
       }
 
+      if (res.sample) res.sample.usage = result.body?.usage;
       const json = JSON.stringify(result.body);
       responseHeaders['Content-Length'] = Buffer.byteLength(json);
       res.writeHead(result.status, responseHeaders);
@@ -284,6 +289,7 @@ async function handleNonStreamingMessages(res, { prompt, systemPrompt, model, bo
 
     log('debug', '[CLI] result type:', cliResult.type, 'is_error:', cliResult.is_error);
 
+    if (res.sample) res.sample.usage = cliResult.usage;
     if (cliResult.is_error) {
       const errText = (cliResult.result || cliResult.error || '').toLowerCase();
       log('warn', '[CLI] returned is_error=true:', cliResult.result || cliResult.error);
@@ -330,10 +336,12 @@ function handleStreamingMessages(req, res, { prompt, systemPrompt, model, body }
     timeoutMs: REQUEST_TIMEOUT_MS,
 
     onEvent(cliEvent) {
+      if (res.sample && cliEvent.type === 'result') res.sample.usage = cliEvent.usage;
       if (errored) return;
 
       // Check for authentication error in assistant event (error field)
       if (cliEvent.type === 'assistant' && cliEvent.error === 'authentication_failed') {
+        if (res.sample) res.sample.failed = true;
         errored = true;
         for (const chunk of translator.errorEvent(
           'authentication_error',
@@ -358,6 +366,7 @@ function handleStreamingMessages(req, res, { prompt, systemPrompt, model, body }
         } else if (errText.includes('overloaded')) {
           errType = 'overloaded_error';
         }
+        if (res.sample) res.sample.failed = true;
         errored = true;
         for (const chunk of translator.errorEvent(errType, errMsg)) {
           res.write(chunk);
@@ -377,6 +386,7 @@ function handleStreamingMessages(req, res, { prompt, systemPrompt, model, body }
       if (errored) return;
 
       if (exitCode !== 0) {
+        if (res.sample) res.sample.failed = true;
         log('warn', `[CLI] Claude CLI exited with code ${exitCode} during streaming`);
       }
 
@@ -392,6 +402,7 @@ function handleStreamingMessages(req, res, { prompt, systemPrompt, model, body }
 
     onError(err) {
       if (errored) return;
+      if (res.sample) res.sample.failed = true;
       errored = true;
       log('error', '[CLI] Streaming error:', err.message);
 
@@ -598,6 +609,7 @@ async function handleNonStreamingMessagesWithMcp(res, { prompt, systemPrompt, mo
 
   log('debug', '[MCP] result type:', cliResult.type, 'is_error:', cliResult.is_error);
 
+  if (res.sample) res.sample.usage = cliResult.usage;
   if (cliResult.is_error) {
     const errText = (cliResult.result || cliResult.error || '').toLowerCase();
     log('warn', '[MCP] returned is_error=true:', cliResult.result || cliResult.error);
@@ -652,10 +664,12 @@ function handleStreamingMessagesWithMcp(req, res, { prompt, systemPrompt, model,
       mcpConfigPath,
 
       onEvent(cliEvent) {
+        if (res.sample && cliEvent.type === 'result') res.sample.usage = cliEvent.usage;
         if (errored) return;
 
         // Check for authentication error in assistant event
         if (cliEvent.type === 'assistant' && cliEvent.error === 'authentication_failed') {
+          if (res.sample) res.sample.failed = true;
           errored = true;
           for (const chunk of translator.errorEvent(
             'authentication_error',
@@ -681,6 +695,7 @@ function handleStreamingMessagesWithMcp(req, res, { prompt, systemPrompt, model,
           } else if (errText.includes('overloaded')) {
             errType = 'overloaded_error';
           }
+          if (res.sample) res.sample.failed = true;
           errored = true;
           for (const chunk of translator.errorEvent(errType, errMsg)) {
             res.write(chunk);
@@ -701,6 +716,7 @@ function handleStreamingMessagesWithMcp(req, res, { prompt, systemPrompt, model,
         if (errored) { finish(); return; }
 
         if (exitCode !== 0) {
+          if (res.sample) res.sample.failed = true;
           log('warn', `[MCP] Claude CLI exited with code ${exitCode} during streaming`);
         }
 
@@ -716,6 +732,7 @@ function handleStreamingMessagesWithMcp(req, res, { prompt, systemPrompt, model,
 
       onError(err) {
         if (errored) { finish(); return; }
+        if (res.sample) res.sample.failed = true;
         errored = true;
         log('error', '[MCP] Streaming error:', err.message);
 
@@ -746,6 +763,10 @@ async function router(req, res) {
   const path = url.pathname;
   const method = req.method.toUpperCase();
 
+  if (metrics && (path === '/metrics' || path === '/dashboard')) {
+    return metrics.serve(req, res, url);
+  }
+
   // CORS preflight
   if (method === 'OPTIONS') {
     res.writeHead(204, {
@@ -763,6 +784,7 @@ async function router(req, res) {
 
   // Messages API
   if (path === '/v1/messages' && method === 'POST') {
+    metrics?.observe(res);
     return handleMessages(req, res);
   }
 
