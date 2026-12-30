@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -94,4 +96,26 @@ test('an unavailable dashboard does not interrupt metrics or require a proxy res
   assert.ok(dashboard.body.includes(origin + '/embed/usage#token=viewer'));
   assert.ok(!dashboard.body.includes('test-issuer'));
   assert.equal(issue.mock.callCount(), 2);
+});
+
+test('dashboard setup rejects invalid inputs before any network call', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'metrics-setup-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'viewer.env');
+  const script = fileURLToPath(new URL('../examples/usage-dashboard.js', import.meta.url));
+  const db = join(dir, 'usage.db');
+  const env = { METRICS_DB: db, METRICS_ORIGIN: 'http://127.0.0.1:4170', ADMIN_TOKEN: 'test-only' };
+  const mock = join(dir, 'offline.mjs');
+  writeFileSync(mock, "globalThis.fetch = async () => { throw Error('unexpected HTTP request'); };");
+  const setup = () => spawnSync(process.execPath, ['--import', mock, script, file], { env, encoding: 'utf8' });
+  writeFileSync(db, '');
+  assert.match(setup().stderr, /expected the proxy_usage view/i);
+  assert.equal(existsSync(file), false);
+  await openMetrics({ ...env, METRICS_ORIGIN: '', METRICS_PASSWORD: 'a-local-test-password' }, '127.0.0.1', 8082);
+  writeFileSync(file, 'keep');
+  assert.match(setup().stderr, /EEXIST/);
+  assert.equal(readFileSync(file, 'utf8'), 'keep');
+  rmSync(file);
+  assert.match(setup().stderr, /unexpected HTTP request/);
+  assert.equal(existsSync(file), false);
 });
