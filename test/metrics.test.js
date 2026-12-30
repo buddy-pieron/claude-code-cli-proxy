@@ -61,3 +61,37 @@ test('counts a close once, distinguishes SSE failure, cancellation and missing u
   await get('/metrics');
   assert.equal(res.status, 403);
 });
+
+test('an unavailable dashboard does not interrupt metrics or require a proxy restart', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dashboard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const origin = 'http://127.0.0.1:4170';
+  const password = 'temporary-test-password';
+  const metrics = await openMetrics({
+    METRICS_DB: join(dir, 'db'), METRICS_PASSWORD: password,
+    METRICS_BOARD: 'usage', METRICS_ORIGIN: origin, METRICS_ISSUER: 'test-issuer',
+  }, '127.0.0.1', 8082);
+  const headers = { host: '127.0.0.1:8082' };
+  const get = async path => {
+    const res = {
+      setHeader() {}, writeHead(status) { this.status = status; }, end(body) { this.body = body; },
+    };
+    await metrics.serve({ method: 'GET', headers }, res, new URL(path, 'http://localhost'));
+    return res;
+  };
+  const issue = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
+  assert.equal((await get('/dashboard')).status, 401);
+  assert.equal(issue.mock.callCount(), 0);
+  headers.authorization = 'Basic ' + Buffer.from('metrics:' + password).toString('base64');
+  assert.equal((await get('/dashboard')).status, 503);
+  const request = Object.assign(new EventEmitter(), { writableFinished: true, statusCode: 200 });
+  metrics.observe(request);
+  request.emit('close');
+  assert.equal(JSON.parse((await get('/metrics')).body).rows[0].requests, 1);
+  issue.mock.mockImplementation(async () => Response.json({ url: origin + '/embed/usage#token=viewer' }));
+  const dashboard = await get('/dashboard');
+  assert.equal(dashboard.status, 200);
+  assert.ok(dashboard.body.includes(origin + '/embed/usage#token=viewer'));
+  assert.ok(!dashboard.body.includes('test-issuer'));
+  assert.equal(issue.mock.callCount(), 2);
+});
